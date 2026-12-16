@@ -25,13 +25,12 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-from copy import copy
 import math
 import re
 
 import requests
 
-from ..common import ConfigFormat, ContentIncludeMode, ContentLocation
+from ..common import ConfigFormat, ContentIncludeMode
 from ..locale import gettext_lazy as _
 from ..utils.http import read_bounded_response
 from ..utils.parse import URL_ENCODED_PATH_SAFE_CHARS
@@ -79,11 +78,9 @@ class ConfigHTTP(ConfigBase):
         """
         super().__init__(**kwargs)
 
-        # A configuration read from the web follows the asset's location,
-        # but may never name files on this machine
-        if self.location in (None, ContentLocation.LOCAL):
-            self.asset = copy(self.asset)
-            self.asset._location = ContentLocation.HOSTED
+        # A configuration read from the web may not name or include files on
+        # this computer
+        self.asset = self.asset.copy(allow_path="")
 
         self.schema = "https" if self.secure else "http"
 

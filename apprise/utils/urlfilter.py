@@ -27,11 +27,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from enum import Enum
+from functools import partial
 import ipaddress
 import re
+import socket
 from typing import Any, Optional, Union
 from urllib.parse import unquote, urlsplit
 
+from ..common import FilterVerdict
 from ..exception import AppriseImproperlyConfigured
 from .http import HTTPPolicy, is_public_ip_address
 from .parse import parse_url
@@ -40,36 +45,54 @@ from .parse import parse_url
 # AppriseURLFilter class docstring below for what it does.
 INTERNAL_TOKEN = "internal"
 
+
+class URLRuleKind(str, Enum):
+    """The kinds of rule an allow or deny list may hold."""
+
+    # The reserved "internal" token; looked up when a URL is checked
+    INTERNAL = "internal"
+
+    # A rule with a scheme or a path, such as https://example.com/files
+    URL = "url"
+
+    # A host, with an optional port, such as *.example.com:8080
+    HOST = "host"
+
+
 # The bounded resolver used to look up hosts for the "internal" rule
-_HTTP_RESOLVER = HTTPPolicy()
+HTTP_RESOLVER = HTTPPolicy()
 
 # Keep patterns reasonably sized even though matching is bounded
-_MAX_WILDCARDS_PER_RULE = 8
+MAX_WILDCARDS_PER_RULE = 8
 
 # The longest host (with its port) we will try to match
-_MAX_HOST_LENGTH = 255
+MAX_HOST_LENGTH = 255
 
 # The longest URL we will try to match; it leaves room for a normal
 # hostname, path, and query string
-_MAX_URL_LENGTH = 4096
+MAX_URL_LENGTH = 4096
 
 # Finds a % that is not followed by two hex digits (a malformed escape)
-_INVALID_PERCENT_ESCAPE = re.compile(r"%(?![0-9a-f]{2})", re.IGNORECASE)
+INVALID_PERCENT_ESCAPE = re.compile(r"%(?![0-9a-f]{2})", re.IGNORECASE)
 
 # Finds a %XX escape still left after decoding (an escape that was
 # encoded twice)
-_ENCODED_PERCENT_ESCAPE = re.compile(r"%[0-9a-f]{2}", re.IGNORECASE)
+ENCODED_PERCENT_ESCAPE = re.compile(r"%[0-9a-f]{2}", re.IGNORECASE)
+
+# Text that may be an IPv4 address written in a legacy form, such as
+# 2130706433 or 0x7f.1; it always starts with a digit
+LEGACY_IPV4 = re.compile(r"^[0-9][0-9a-fx.]*$", re.IGNORECASE)
+
+# The rules a program may hand over: one string separated by commas or
+# whitespace, or a list holding one rule per entry
+AppriseURLRules = Union[str, Sequence[str]]
+
+# The port a web address uses when it does not write one.  Only the reject
+# rules use it, so a rule naming port 443 also covers https://host/.
+DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
-class _TooManyWildcardsError(AppriseImproperlyConfigured):
-    """Raised when a URL filter rule contains too many wildcards."""
-
-
-class _InvalidURLRuleError(AppriseImproperlyConfigured):
-    """Raised when a URL rule cannot be compared safely."""
-
-
-def _resolve_addresses(
+def resolve_addresses(
     host: str,
 ) -> Optional[list[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]]:
     """Resolve a host into IP objects using Apprise's bounded resolver.
@@ -90,7 +113,7 @@ def _resolve_addresses(
 
     try:
         # Look the hostname up
-        results = _HTTP_RESOLVER.resolve(literal, None)
+        results = HTTP_RESOLVER.resolve(literal, None)
     except Exception:
         # DNS resolution failed.
         return None
@@ -111,10 +134,10 @@ def _resolve_addresses(
     return addresses or None
 
 
-def _decode_url_component(value: str) -> str:
+def decode_url_component(value: str) -> str:
     """Decode one URL component or reject ambiguous input."""
     # A % that does not start a valid escape can not be decoded safely
-    if _INVALID_PERCENT_ESCAPE.search(value):
+    if INVALID_PERCENT_ESCAPE.search(value):
         raise ValueError("malformed percent escape")
 
     # Decode the %XX escapes; invalid UTF-8 raises here
@@ -122,7 +145,7 @@ def _decode_url_component(value: str) -> str:
 
     # A remaining escape would require another decode with server-specific
     # behavior, so fail closed rather than risk inconsistent authorization.
-    if _ENCODED_PERCENT_ESCAPE.search(decoded):
+    if ENCODED_PERCENT_ESCAPE.search(decoded):
         raise ValueError("nested percent escape")
 
     # Control characters (including NUL) are never part of a real URL
@@ -133,10 +156,10 @@ def _decode_url_component(value: str) -> str:
     return decoded
 
 
-def _canonicalize_path(path: str) -> str:
+def canonicalize_path(path: str) -> str:
     """Decode and collapse URL path separators and dot segments."""
     # Treat a backslash the same as a forward slash
-    decoded = _decode_url_component(path).replace("\\", "/")
+    decoded = decode_url_component(path).replace("\\", "/")
 
     # Remember the path's shape before it is split apart
     trailing_slash = decoded.endswith(("/", "/.", "/.."))
@@ -170,7 +193,7 @@ def _canonicalize_path(path: str) -> str:
     return canonical.lower()
 
 
-def _glob_match(
+def glob_match(
     pattern: str,
     value: str,
     host: bool = False,
@@ -231,35 +254,137 @@ def _glob_match(
     )
 
 
-def _strip_host_dot(value: str) -> str:
-    """Drop a hostname's trailing dot, keeping any port."""
-    # A host with a port: strip the dot from the host part only
-    if value.count(":") == 1:
-        host, separator, port = value.rpartition(":")
-        return f"{host.rstrip('.')}{separator}{port}"
+def split_authority(authority: str) -> tuple[str, Optional[str]]:
+    """Split ``host:port``; the port is ``None`` when none is written."""
+    # Split at the last colon, which is where a port starts
+    host, separator, port = authority.rpartition(":")
+    if not separator or (":" in host and not host.endswith("]")):
+        # No port, or an IPv6 address without one
+        host, port = authority, None
 
-    # No port (or an IPv6 address); strip the dot from the end
-    return value.rstrip(".")
+    # Drop a fully-qualified hostname's optional trailing dot
+    return host.rstrip("."), port
 
 
-class _HostRule:
-    """A deterministic host glob with the same ``match`` interface as regex."""
+def join_authority(host: str, port: Optional[str]) -> str:
+    """Put a host and an optional port back together as ``host:port``."""
+    # A missing port leaves the host on its own
+    return host if port is None else f"{host}:{port}"
+
+
+def normalize_host(host: str) -> str:
+    """Write an IP address host the standard way, or return it unchanged.
+
+    This stops another spelling of an address, such as ``2130706433`` for
+    ``127.0.0.1``, from slipping past a rule.
+    """
+    # A bracketed IPv6 address is compared without its brackets
+    literal = (
+        host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    )
+
+    try:
+        # A standard IPv4 or IPv6 address
+        address = ipaddress.ip_address(literal)
+
+    except ValueError:
+        # Anything that can not be a legacy IPv4 address is a hostname
+        if not LEGACY_IPV4.match(literal):
+            return host
+
+        try:
+            # inet_aton() reads the same legacy forms the system resolver
+            # does, such as 0x7f000001 and 017700000001
+            address = ipaddress.IPv4Address(socket.inet_aton(literal))
+
+        except OSError:
+            # Only looks like a number; treat it as a hostname
+            return host
+
+    # An IPv4 address wrapped in IPv6 is judged as the IPv4 address
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+
+    # IPv6 addresses keep their brackets, as they are written in a URL
+    return f"[{address}]" if address.version == 6 else str(address)
+
+
+class URLCandidate:
+    """One web address, split into the parts rules compare against."""
+
+    __slots__ = ("host", "path", "port", "query", "scheme")
+
+    def __init__(
+        self,
+        scheme: str,
+        host: str,
+        port: Optional[str],
+        path: str,
+        query: str,
+    ) -> None:
+        """Store the address parts, already in the form rules expect."""
+        # The scheme, such as http or https
+        self.scheme = scheme
+
+        # The host, and the port written in the address (None when unset)
+        self.host = host
+        self.port = port
+
+        # The decoded, lower-cased path and query string
+        self.path = path
+        self.query = query
+
+    @property
+    def authority(self) -> str:
+        """Return ``host:port`` exactly as the address wrote it."""
+        # A port left out stays left out
+        return join_authority(self.host, self.port)
+
+    @property
+    def effective_port(self) -> Optional[str]:
+        """Return the port the request really uses, written or not."""
+        # An unwritten port is the scheme's default one
+        return self.port or DEFAULT_PORTS.get(self.scheme)
+
+
+class HostRule:
+    """A host glob such as ``example.com`` or ``*.example.com:8080``."""
 
     def __init__(self, pattern: str) -> None:
-        # Store the pattern without a trailing dot
-        self.pattern = _strip_host_dot(pattern)
+        """Prepare a host rule, with an optional port."""
+        # The host and port the rule names; the port is None when unset
+        self.host, self.port = split_authority(pattern)
 
-    def match(self, value: str) -> bool:
-        # Compare against the lower-cased host without a trailing dot
-        return _glob_match(
-            self.pattern, _strip_host_dot(value.lower()), host=True
-        )
+        # The rule as compared, without a trailing dot
+        self.pattern = join_authority(self.host, self.port)
+
+    def match(self, candidate: URLCandidate, reject: bool = False) -> bool:
+        """Return whether the address's host and port match this rule.
+
+        A reject rule naming no port covers every port.
+        """
+        if not reject:
+            # An allow rule matches the host and port exactly as written
+            value = candidate.authority
+
+        elif self.port is None:
+            # A reject rule naming no port covers every port
+            value = candidate.host
+
+        else:
+            # A reject rule naming a port also covers that port when the
+            # address leaves it unwritten
+            value = join_authority(candidate.host, candidate.effective_port)
+
+        # Compare the host (and port) against the pattern
+        return glob_match(self.pattern, value, host=True)
 
 
-class _URLRule:
-    """Match a URL rule by scheme, authority, and path."""
+class URLRule:
+    """Match a URL rule by scheme, host, port, path and query."""
 
     def __init__(self, token: str, implicit: bool = False) -> None:
+        """Prepare a URL rule; ``implicit`` means no scheme was written."""
         # Split the rule into its URL parts
         parsed = urlsplit(token)
 
@@ -271,58 +396,40 @@ class _URLRule:
 
         try:
             # Store the path and query in the form they are compared in
-            self.path = _canonicalize_path(parsed.path)
-            self.query = _decode_url_component(parsed.query).lower()
+            self.path = canonicalize_path(parsed.path)
+            self.query = decode_url_component(parsed.query).lower()
+
         except (UnicodeError, ValueError) as exc:
             # A rule that can not be read safely stops configuration
-            raise _InvalidURLRuleError(
+            raise AppriseImproperlyConfigured(
                 f"URL filter rule cannot be normalized safely: {token}"
             ) from exc
 
-        # A missing rule port must not match an explicit candidate port.
-        authority = parsed.netloc
-        self.host, separator, self.port = authority.rpartition(":")
-        if not separator or ":" in self.host:
-            # No port, or an IPv6 address
-            self.host = authority
-            self.port = None
+        # The host and port the rule names; the port is None when unset
+        self.host, self.port = split_authority(parsed.netloc)
 
-        # Store the host without a trailing dot
-        self.host = self.host.rstrip(".")
+    def match(self, candidate: URLCandidate, reject: bool = False) -> bool:
+        """Return whether the address matches this rule.
 
-    def match(self, value: Any) -> bool:
-        try:
-            # Split the URL and put its path and query in compared form
-            candidate = urlsplit(value.lower())
-            candidate_path = _canonicalize_path(candidate.path)
-            candidate_query = _decode_url_component(candidate.query).lower()
-        except (AttributeError, TypeError, UnicodeError, ValueError):
-            # Anything that can not be read is not a match
-            return False
-
+        A reject rule naming no port covers every port.
+        """
         # The scheme must be one the rule allows
         if candidate.scheme not in self.schemes:
             return False
 
-        # The host and port part of the URL
-        authority = candidate.netloc
-
-        # Split off the port, if there is one
-        candidate_host, port_separator, candidate_port = authority.rpartition(
-            ":"
+        # An allow rule needs the port exactly as written.  A reject rule
+        # naming no port covers every port, and one naming a port also
+        # covers that port when the address leaves it unwritten.
+        port_matches = (
+            (self.port is None or self.port == candidate.effective_port)
+            if reject
+            else self.port == candidate.port
         )
-        if not port_separator or ":" in candidate_host:
-            # No port, or an IPv6 address
-            candidate_host = authority
-            candidate_port = None
 
-        # Normalize a fully-qualified hostname's optional trailing dot.
-        candidate_host = candidate_host.rstrip(".")
-
-        # The port must be the same and the host must match the pattern
-        if self.port != candidate_port or not _glob_match(
+        # The port must match and the host must match the pattern
+        if not port_matches or not glob_match(
             self.host,
-            candidate_host,
+            candidate.host,
             host=True,
         ):
             return False
@@ -330,25 +437,28 @@ class _URLRule:
         if self.path in ("", "/"):
             # A rule without a path matches every path
             path_matches = True
+
         elif self.path.endswith("/"):
             # A trailing slash means the path itself and all descendants.
             prefix = self.path.rstrip("/")
-            path_matches = _glob_match(
+            path_matches = glob_match(
                 prefix,
-                candidate_path.rstrip("/"),
+                candidate.path.rstrip("/"),
                 prefix=True,
             )
+
         elif self.path.endswith("*"):
             # A trailing star accepts the path with an optional final slash.
-            path_matches = _glob_match(
+            path_matches = glob_match(
                 self.path,
-                candidate_path.rstrip("/"),
+                candidate.path.rstrip("/"),
             )
+
         else:
             # Other paths match exactly or at a directory boundary.
-            path_matches = _glob_match(
+            path_matches = glob_match(
                 self.path,
-                candidate_path,
+                candidate.path,
                 prefix=True,
             )
 
@@ -357,9 +467,9 @@ class _URLRule:
             return False
 
         # A rule without a query continues to accept any candidate query.
-        return not self.has_query or _glob_match(
+        return not self.has_query or glob_match(
             self.query,
-            candidate_query,
+            candidate.query,
             query=True,
         )
 
@@ -379,32 +489,55 @@ class AppriseURLFilter:
       - '*' will match any sequence of characters.
       - '?' will match a single alphanumeric/dash/underscore character.
 
-    URL paths also match their descendants at a directory boundary.
+    URL paths also match their descendants at a directory boundary.  A deny
+    rule that names no port covers every port.
     """
 
-    def __init__(self, allow_list: str, deny_list: str) -> None:
+    def __init__(
+        self, allow_list: AppriseURLRules, deny_list: AppriseURLRules
+    ) -> None:
+        """Parse the allow and deny lists once."""
+        # Keep the lists as given, so a copy can change one and keep the other
+        self.allow_list = allow_list
+        self.deny_list = deny_list
+
         # Parse once so request-time checks remain small and predictable.
-        self.allow_rules = self._parse_list(allow_list)
-        self.deny_rules = self._parse_list(deny_list)
+        self.allow_rules = self.parse_rules(allow_list)
+        self.deny_rules = self.parse_rules(deny_list)
+
+        # True when "internal" is one of the deny rules; it is checked for
+        # every address a download resolves to, so it is worked out once
+        self.blocks_internal = any(
+            kind == URLRuleKind.INTERNAL for _pattern, kind in self.deny_rules
+        )
 
         # Download rules for HTTPPolicySession: the URL and every address it
-        # resolves to are checked against these same lists
+        # resolves to are checked against these same lists.  The URL check
+        # skips the "internal" lookup, since the address check applies it to
+        # every address the download connects to.  Methods and partial() are
+        # used rather than lambdas so an asset holding this can be pickled.
         self.policy = HTTPPolicy(
-            url_filter=lambda url: self.is_allowed(url, resolve=False),
+            url_filter=partial(self.is_allowed, resolve=False),
             address_filter=self.is_address_allowed,
         )
 
-    def _parse_list(self, list_str: str) -> list[tuple[Any, str]]:
-        """Parse comma- or whitespace-separated filter rules.
+    def parse_rules(
+        self, rules: AppriseURLRules
+    ) -> tuple[tuple[Any, URLRuleKind], ...]:
+        """Parse comma- or whitespace-separated filter rules, or a list.
 
         Tokens are classified as follows:
           - The reserved "internal" token (resolve + IP-class check).
           - URL tokens with a scheme or path.
           - Host-based tokens: those that do not contain a "/".
         """
-        # Rules are separated by commas or whitespace and compared in
-        # lower case
-        tokens = re.split(r"[\s,]+", list_str.strip().lower())
+        # A string is separated by commas or whitespace; a list already
+        # holds one rule per entry.  Rules are compared in lower case.
+        tokens = (
+            re.split(r"[\s,]+", rules.strip().lower())
+            if isinstance(rules, str)
+            else [rule.strip().lower() for rule in rules]
+        )
 
         # Each rule is stored as (compiled rule, kind)
         rules = []
@@ -415,57 +548,57 @@ class AppriseURLFilter:
 
             if token == INTERNAL_TOKEN:
                 # Resolved/classified at match time; nothing to compile.
-                rules.append((None, "internal"))
+                rules.append((None, URLRuleKind.INTERNAL))
                 continue
 
-            if token.count("*") > _MAX_WILDCARDS_PER_RULE:
+            if token.count("*") > MAX_WILDCARDS_PER_RULE:
                 # Invalid administrator policy should stop startup clearly.
-                raise _TooManyWildcardsError(
+                raise AppriseImproperlyConfigured(
                     "URL filter rules may contain at most"
-                    f" {_MAX_WILDCARDS_PER_RULE} wildcards: {token}"
+                    f" {MAX_WILDCARDS_PER_RULE} wildcards: {token}"
                 )
 
             if token.startswith(("http://", "https://")):
                 # Explicit URL tokens retain their selected scheme.
-                rules.append((_URLRule(token), "url"))
+                rules.append((URLRule(token), URLRuleKind.URL))
 
             elif "/" in token:
                 # Implicit URL tokens match HTTP and HTTPS.
                 rules.append(
-                    (_URLRule("http://" + token, implicit=True), "url")
+                    (
+                        URLRule("http://" + token, implicit=True),
+                        URLRuleKind.URL,
+                    )
                 )
 
             else:
                 # A hostname, with an optional port
-                rules.append((_HostRule(token), "host"))
+                rules.append((HostRule(token), URLRuleKind.HOST))
 
-        return rules
+        # A tuple can't be changed by accident once it is shared
+        return tuple(rules)
 
-    def _internal_target(self, host: str) -> Optional[str]:
+    def internal_target(self, host: str) -> Optional[FilterVerdict]:
         """Return why a host counts as internal, or ``None`` when it is public.
 
-        - ``"unresolved"``: it has no address, so it is refused to be safe.
-        - ``"internal"``: one of its addresses is on the local network.
+        - ``FilterVerdict.UNRESOLVED``: it has no address, so it is refused
+          to be safe.
+        - ``FilterVerdict.INTERNAL``: one of its addresses is on the local
+          network.
         """
         # Look up every address the host has
-        addresses = _resolve_addresses(host)
+        addresses = resolve_addresses(host)
 
         # A host with no address can not be shown to be public
         if not addresses:
-            return "unresolved"
+            return FilterVerdict.UNRESOLVED
 
         # One private address is enough to refuse the host
         return (
-            "internal"
+            FilterVerdict.INTERNAL
             if not all(is_public_ip_address(addr) for addr in addresses)
             else None
         )
-
-    @property
-    def blocks_internal(self) -> bool:
-        """Return whether the deny list enables internal-address blocking."""
-        # True when "internal" is one of the deny rules
-        return any(kind == "internal" for _pattern, kind in self.deny_rules)
 
     def is_address_allowed(self, address: str) -> bool:
         """Apply the configured internal-address policy to one DNS answer."""
@@ -478,86 +611,100 @@ class AppriseURLFilter:
 
     def is_allowed(self, url: Any, resolve: bool = True) -> bool:
         """Check a URL against the deny list first, then the allow list."""
-        # Allowed when no rule refuses it
-        return self.refusal(url, resolve=resolve) is None
+        return self.verdict(url, resolve=resolve) == FilterVerdict.ALLOWED
 
-    def refusal(self, url: Any, resolve: bool = True) -> Optional[str]:
-        """Return which rule refuses a URL, or ``None`` when it is allowed.
+    def verdict(self, url: Any, resolve: bool = True) -> FilterVerdict:
+        """Return what the lists decide about a URL.
 
-        - ``"invalid"``: it cannot be read as a web address.
-        - ``"internal"``: the deny list holds ``internal`` and the host is on
-          the local network (only looked up when ``resolve`` is set).
-        - ``"unresolved"``: the same, but the host has no address at all.
-        - ``"deny"``: a deny rule matches it.
-        - ``"allow"``: no allow rule matches it.
+        - ``FilterVerdict.ALLOWED``: it may be used.
+        - ``FilterVerdict.INVALID``: it cannot be read as a web address.
+        - ``FilterVerdict.INTERNAL``: the deny list holds ``internal`` and
+          the host is on the local network (only looked up when ``resolve``
+          is set).
+        - ``FilterVerdict.UNRESOLVED``: the same, but the host has no
+          address at all.
+        - ``FilterVerdict.DENIED``: a deny rule matches it.
+        - ``FilterVerdict.NOT_ALLOWED``: no allow rule matches it.
         """
         # Reject invalid or unusually long values before parsing or matching.
-        if not isinstance(url, str) or len(url) > _MAX_URL_LENGTH:
-            return "invalid"
+        if not isinstance(url, str) or len(url) > MAX_URL_LENGTH:
+            return FilterVerdict.INVALID
 
         try:
             # Read the host and port the way Apprise does
             parsed = parse_url(url, strict_port=True, simple=True)
 
-            # Validate the raw components even when only a host rule applies.
+            # Split the URL the way the download library does, and put its
+            # path and query in the form rules compare them in
             raw_url = urlsplit(url)
-            _canonicalize_path(raw_url.path)
-            _decode_url_component(raw_url.query)
+            path = canonicalize_path(raw_url.path)
+            query = decode_url_component(raw_url.query).lower()
+
+            # The host and port the download library would connect to
+            raw_host = raw_url.hostname
+            raw_port = raw_url.port
 
         except (UnicodeError, ValueError):
             # Treat malformed URLs that raise, such as broken IPv6, as denied.
-            return "invalid"
+            return FilterVerdict.INVALID
 
         # The URL could not be parsed at all
         if not parsed:
-            return "invalid"
+            return FilterVerdict.INVALID
 
         # A parsed result with no usable host can't be matched against
         # anything meaningfully -- treat it as blocked rather than let an
         # empty/None host reach string formatting or DNS resolution below.
         host = parsed.get("host")
         if not host:
-            return "invalid"
+            return FilterVerdict.INVALID
 
         # includes port if present
         port = parsed.get("port")
         netloc = f"{host}:{port}" if port is not None else host
 
         # Reject an unusually long host before matching it
-        if len(netloc) > _MAX_HOST_LENGTH:
-            return "invalid"
+        if len(netloc) > MAX_HOST_LENGTH:
+            return FilterVerdict.INVALID
+
+        # Compare the host in lower case, without a trailing dot
+        host = host.lower().rstrip(".")
+
+        # An address such as http://a@b@example.com/ is read differently
+        # by different parsers.  Refuse it rather than check one host and
+        # connect to another.
+        if raw_host is not None and (
+            raw_host.rstrip(".") != host.strip("[]") or raw_port != port
+        ):
+            return FilterVerdict.INVALID
+
+        # The parts every rule compares against
+        candidate = URLCandidate(
+            scheme=raw_url.scheme,
+            host=normalize_host(host),
+            port=None if port is None else str(port),
+            path=path,
+            query=query,
+        )
 
         # Check deny rules first.
         for pattern, kind in self.deny_rules:
-            if kind == "internal":
+            if kind == URLRuleKind.INTERNAL:
                 # Only looked up when asked, as it needs a DNS lookup.
-                internal = self._internal_target(host) if resolve else None
+                internal = self.internal_target(host) if resolve else None
                 if internal is not None:
                     return internal
 
-            elif kind == "url":
-                # A URL rule is compared against the whole URL
-                if pattern.match(url):
-                    return "deny"
-
-            elif pattern.match(netloc):
-                # A host rule is compared against the host and port
-                return "deny"
+            elif pattern.match(candidate, reject=True):
+                # A host or URL rule refuses the address
+                return FilterVerdict.DENIED
 
         # Then check allow rules. "internal" has no meaning as a positive
         # match (there's nothing bounded to allow), so it's ignored here.
         for pattern, kind in self.allow_rules:
-            if kind == "internal":
-                continue
-
-            if kind == "url":
-                # A URL rule is compared against the whole URL
-                if pattern.match(url):
-                    return None
-
-            elif pattern.match(netloc):
-                # A host rule is compared against the host and port
-                return None
+            if kind != URLRuleKind.INTERNAL and pattern.match(candidate):
+                # A host or URL rule allows the address
+                return FilterVerdict.ALLOWED
 
         # Nothing on the allow list matched
-        return "allow"
+        return FilterVerdict.NOT_ALLOWED

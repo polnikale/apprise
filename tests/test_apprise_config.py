@@ -40,7 +40,6 @@ from apprise import (
     ConfigFormat,
     ConfigurationManager,
     ContentIncludeMode,
-    ContentLocation,
     NotificationManager,
     NotifyFormat,
 )
@@ -49,6 +48,7 @@ from apprise.config.file import ConfigFile
 from apprise.config.http import ConfigHTTP
 from apprise.logger import LogCapture
 from apprise.plugins import NotifyBase
+from apprise.utils.pathfilter import PathRuleKind
 
 logging.disable(logging.CRITICAL)
 
@@ -534,7 +534,7 @@ def test_invalid_apprise_config(tmpdir):
     t.write(buf)
 
     # Create ourselves a config object with caching disbled
-    ac = AppriseConfig(recursion=2, insecure_includes=True, cache=False)
+    ac = AppriseConfig(recursion=2, cache=False)
 
     # Nothing loaded yet
     assert len(ac) == 0
@@ -879,32 +879,18 @@ include strict://{cfg04!s}""")
     assert len(ac) == 1
 
     # 2 services loaded
-    # 1 - from the file read (which is set at mode STRICT
+    # 1 - from the file read
     # 1 - from the always://
     #
     # The never:// can ever be includeed, and the strict:// is ot of type
     #  file:// (the one doing the include) so it is also ignored.
-    #
-    # By turning on the insecure_includes, we can include the strict files too
     assert len(ac.services()) == 2
 
-    # Create ourselves a config object
+    # The deprecated insecure_includes flag no longer lifts the strict://
+    # boundary
     ac = AppriseConfig(recursion=1, insecure_includes=True)
-
-    # There are no services loaded
-    assert len(ac) == 0
-
-    # load our configuration
     assert ac.add(configs=str(cfg04)) is True
-
-    # verify it loaded
-    assert len(ac) == 1
-
-    # 3 services loaded
-    # 1 - from the file read (which is set at mode STRICT
-    # 1 - from the always://
-    # 1 - from the strict:// (due to insecure_includes set)
-    assert len(ac.services()) == 3
+    assert len(ac.services()) == 2
 
 
 def test_apprise_config_file_loading(tmpdir):
@@ -1593,11 +1579,12 @@ def test_configuration_manager_no_import_failures():
     C_MGR.unload_modules()
 
 
-def test_config_location_limits_url_files(tmpdir):
-    """Every configuration source follows the asset's location.
+def test_config_path_rules_limit_url_files(tmpdir):
+    """Every configuration source follows the asset's path rules.
 
-    - Unset or LOCAL: services may name local files
-    - HOSTED: services naming local files are refused
+    - By default, or inside an allowed folder, services may name local files
+    - With no folder allowed, services naming local files are refused
+    - A configuration read from the web never names local files
     """
     path = tmpdir.join("template.json")
     path.write("{}")
@@ -1607,69 +1594,61 @@ def test_config_location_limits_url_files(tmpdir):
         cfg_file = tmpdir.join(f"apprise.{fmt}")
         cfg_file.write(content)
 
-        for location, expected in (
-            (None, 1),
-            (ContentLocation.LOCAL, 1),
-            (ContentLocation.HOSTED, 0),
+        for kwargs, expected in (
+            ({}, 1),
+            ({"allow_path": str(tmpdir)}, 1),
+            ({"allow_path": ""}, 0),
         ):
             # In-memory content
-            config = AppriseConfig(asset=AppriseAsset(location=location))
+            config = AppriseConfig(asset=AppriseAsset(**kwargs))
             assert config.add_config(content, format=fmt) is True
             assert len(config.services()) == expected
 
             # A local configuration file
-            config = AppriseConfig(asset=AppriseAsset(location=location))
+            config = AppriseConfig(asset=AppriseAsset(**kwargs))
             assert config.add(str(cfg_file)) is True
             assert len(config.services()) == expected
 
             # A remote configuration never names local files
-            config = AppriseConfig(asset=AppriseAsset(location=location))
+            config = AppriseConfig(asset=AppriseAsset(**kwargs))
             assert config.add(f"http://localhost/apprise?format={fmt}")
             with mock.patch.object(ConfigHTTP, "read", return_value=content):
                 assert len(config.services()) == 0
 
-    # The restriction can not be lifted from inside the configuration
-    config = AppriseConfig(asset=AppriseAsset(location=ContentLocation.HOSTED))
+    # The path rules can not be changed from inside the configuration
+    config = AppriseConfig(asset=AppriseAsset(allow_path=""))
     assert config.add_config(
-        f"asset:\n  location: local\nurls:\n  - {url}\n",
+        f"asset:\n  allow_path: '*'\nurls:\n  - {url}\n",
         format="yaml",
     )
     assert len(config.services()) == 0
-    assert config.location == ContentLocation.HOSTED
-    assert config[0].location == ContentLocation.HOSTED
 
 
 def test_config_from_the_web_never_names_local_files(tmpdir):
-    """A configuration read from a URL is HOSTED unless set stricter.
+    """A configuration read from a URL allows no local folder.
 
-    - Unset or LOCAL become HOSTED; INACCESSIBLE is kept
     - The caller's own asset is not changed
-    - It holds when included, or given a looser asset
+    - It holds when included
     """
     path = tmpdir.join("template.json")
     path.write("{}")
     url = f"workflows://host:443/wf/sig/?template=file://{path}"
-
-    for location, expected in (
-        (None, ContentLocation.HOSTED),
-        (ContentLocation.LOCAL, ContentLocation.HOSTED),
-        (ContentLocation.HOSTED, ContentLocation.HOSTED),
-        (ContentLocation.INACCESSIBLE, ContentLocation.INACCESSIBLE),
-    ):
-        shared = AppriseAsset(location=location)
-        config = AppriseConfig(asset=shared)
-        assert config.add("https://localhost/apprise") is True
-        assert config[0].location == expected
-        assert config.location == location
-        assert shared.location == location
-
-    # A looser asset passed in does not lift it
-    source = ConfigHTTP(host="localhost")
+    shared = AppriseAsset()
+    config = AppriseConfig(asset=shared)
+    assert config.add("https://localhost/apprise") is True
     with mock.patch.object(ConfigHTTP, "read", return_value=url):
-        assert len(source.services(asset=AppriseAsset())) == 0
+        assert len(config.services()) == 0
 
-    # A local file including a web configuration holds it to HOSTED, while
-    # web content naming nothing local still loads
+    assert shared.path_filter.allow_rules == ((None, PathRuleKind.ANY),)
+
+    # Its own asset allows no folder
+    source = ConfigHTTP(host="localhost", asset=shared)
+    assert source.asset.path_filter.allow_rules == ()
+    with mock.patch.object(ConfigHTTP, "read", return_value=url):
+        assert len(source.services()) == 0
+
+    # A local file including a web configuration holds it to no folder,
+    # while web content naming nothing local still loads
     parent = tmpdir.join("parent.txt")
     parent.write("include http://localhost/apprise?format=text")
     for content, expected in ((url, 0), ("json://localhost", 1)):
@@ -1678,50 +1657,65 @@ def test_config_from_the_web_never_names_local_files(tmpdir):
         with mock.patch.object(ConfigHTTP, "read", return_value=content):
             assert len(config.services()) == expected
 
-        assert config[0].location is None
+        assert config[0].asset.path_filter.allow_rules == (
+            (None, PathRuleKind.ANY),
+        )
 
 
-def test_config_location_limits_includes(tmpdir):
-    """The asset's location limits what may be included.
+def test_config_path_rules_limit_includes(tmpdir):
+    """The asset's path rules limit which local files may be included.
 
-    - Unset or LOCAL: local files may be included
-    - HOSTED: only web sources, even with insecure_includes
-    - INACCESSIBLE: nothing
+    - By default, or inside an allowed folder, local files may be included
+    - With no folder allowed, none may be
+    - In-memory content follows the same rules as a file
+    - A web source may still be included
+    - insecure_includes is deprecated and changes nothing
     """
-    tmpdir.join("child.txt").write("json://localhost")
+    child = tmpdir.join("child.txt")
+    child.write("json://localhost")
     parent = tmpdir.join("parent.txt")
     parent.write("include child.txt")
 
-    for location, insecure, expected in (
-        (None, False, 1),
-        (ContentLocation.LOCAL, False, 1),
-        (ContentLocation.HOSTED, False, 0),
-        (ContentLocation.HOSTED, True, 0),
-        (ContentLocation.INACCESSIBLE, False, 0),
+    for kwargs, expected in (
+        ({}, 1),
+        ({"allow_path": str(tmpdir)}, 1),
+        ({"allow_path": ""}, 0),
     ):
-        config = AppriseConfig(
-            recursion=1,
-            insecure_includes=insecure,
-            asset=AppriseAsset(location=location),
-        )
+        config = AppriseConfig(recursion=1, asset=AppriseAsset(**kwargs))
         assert config.add(str(parent)) is True
         assert len(config.services()) == expected
 
-    # A web source may still be included under HOSTED, but not under
-    # INACCESSIBLE
-    include = "include http://localhost/apprise?format=text"
-    for location, expected in (
-        (ContentLocation.HOSTED, 1),
-        (ContentLocation.INACCESSIBLE, 0),
+        config = AppriseConfig(recursion=1, asset=AppriseAsset(**kwargs))
+        assert config.add_config(f"include {child}", format="text")
+        assert len(config.services()) == expected
+
+    # Remove the global test-suite log suppression for this check
+    logging.disable(logging.NOTSET)
+    try:
+        with LogCapture(level=logging.DEPRECATE) as stream:
+            config = AppriseConfig(
+                recursion=1,
+                insecure_includes=True,
+                asset=AppriseAsset(allow_path=""),
+            )
+            logs = stream.getvalue()
+
+    finally:
+        # Restore log suppression for the remainder of the test suite
+        logging.disable(logging.CRITICAL)
+
+    assert "insecure_includes=) is deprecated" in logs
+    assert config.add(str(parent)) is True
+    assert len(config.services()) == 0
+
+    config = AppriseConfig(recursion=1, asset=AppriseAsset(allow_path=""))
+    assert config.add_config(
+        "include http://localhost/apprise?format=text", format="text"
+    )
+    with mock.patch.object(
+        ConfigHTTP, "read", return_value="json://localhost"
     ):
-        config = AppriseConfig(
-            recursion=1, asset=AppriseAsset(location=location)
-        )
-        assert config.add_config(include, format="text") is True
-        with mock.patch.object(
-            ConfigHTTP, "read", return_value="json://localhost"
-        ):
-            assert len(config.services()) == expected
+        assert len(config.services()) == 1
 
 
 def test_config_content_is_not_logged():

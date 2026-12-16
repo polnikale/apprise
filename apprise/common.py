@@ -124,10 +124,8 @@ class ContentIncludeMode(str, Enum):
     All content based plugins will have one of these associated with it.
     """
 
-    # - Content inclusion of same type only; hence a file:// can include
-    #   a file://
-    # - Cross file inclusion is not allowed unless insecure_includes (a flag)
-    #   is set to True. In these cases STRICT acts as type ALWAYS
+    # Content inclusion of same type only; hence a foo:// can only include
+    # another foo://
     STRICT = "strict"
 
     # This content type can never be included
@@ -143,6 +141,31 @@ CONTENT_INCLUDE_MODES: frozenset[str] = frozenset(
 )
 
 
+class FilterVerdict(str, Enum):
+    """What AppriseURLFilter or ApprisePathFilter decided about a value."""
+
+    # It may be used
+    ALLOWED = "allowed"
+
+    # A deny rule matches it
+    DENIED = "denied"
+
+    # No allow rule matches it
+    NOT_ALLOWED = "not_allowed"
+
+    # It can't be read as a web address or a file path
+    INVALID = "invalid"
+
+    # The deny list holds "internal" and the host is on the local network
+    INTERNAL = "internal"
+
+    # The deny list holds "internal" and the host has no address at all
+    UNRESOLVED = "unresolved"
+
+    # It names a Windows file stream (file.txt::$DATA)
+    STREAM = "stream"
+
+
 class ContentLocation(str, Enum):
     """This is primarily used for handling file attachments.  The idea is to
     track the source of the attachment itself.  We don't want remote calls to a
@@ -154,7 +177,14 @@ class ContentLocation(str, Enum):
 
     Obviously local uses of apprise can access both local and remote type
     files.
+
+    NOTE: This will be deprecated in future versions.
     """
+
+    # Content may come from anywhere; nothing is checked (the default).
+    # Deprecated: only the old location= arguments use this; remove it with
+    # them.
+    UNRESTRICTED = "unrestricted"
 
     # Content is located locally (on the same server as apprise)
     LOCAL = "local"

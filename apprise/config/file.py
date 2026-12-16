@@ -43,8 +43,9 @@ class ConfigFile(ConfigBase):
     # The default protocol
     protocol = "file"
 
-    # Configuration file inclusion can only be of the same type
-    allow_cross_includes = ContentIncludeMode.STRICT
+    # Any source may include a local file; the asset's allow and reject lists
+    # decide which files can be read
+    allow_cross_includes = ContentIncludeMode.ALWAYS
 
     def __init__(self, path, **kwargs):
         """Initialize File Object.

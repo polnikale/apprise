@@ -191,7 +191,7 @@ class AttachHTTP(AttachBase):
             # Use the caller's transport when it needs destination policy,
             # then the asset's download rules.  Otherwise use Requests' own,
             # with connections the time limit can reach.
-            url_filter = self.asset.attach_url_filter
+            url_filter = self.asset.url_filter
             session = (
                 self.http_session
                 if self.http_session is not None
@@ -354,10 +354,21 @@ class AttachHTTP(AttachBase):
                         f" {timeout:g}s: {self.url(privacy=True)}"
                     )
 
+                elif isinstance(
+                    e, requests.exceptions.InvalidURL
+                ) and isinstance(session, HTTPPolicySession):
+                    # The address, or one it redirected to, is not allowed
+                    self.logger.error(
+                        "HTTP attachment refused by the download address"
+                        " rules: %s",
+                        self.url(privacy=True),
+                    )
+
                 else:
                     self.logger.error(
                         "A Connection error occurred retrieving HTTP "
-                        f"configuration from {self.host}."
+                        "attachment from %s.",
+                        self.host,
                     )
 
                 self.logger.debug(f"Socket Exception: {e!s}")
